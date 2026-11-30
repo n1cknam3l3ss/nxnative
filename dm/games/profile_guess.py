@@ -207,6 +207,8 @@ def guess(F, hooks=None):
                ('main sets a heap of at most the pool − 64 MB' + (f' − {giant // MiB} MB of bss (counted as used memory)' if giant else '') + f': a {heap // MiB} MB heap region')
                if heap_api else 'main never sets a heap (its memory is its own bss): a 256 MB heap region')
     G['mem_reserve'] = (f'{mem[0]:#x}', mem[3]); G['mem_alias'] = (f'{mem[1]:#x}', ''); G['mem_stack'] = ('0x10000000', ''); G['app_pool'] = (f'{mem[2]:#X}'.replace('0X', '0x'), 'the sdk is built for the Switch 2 (spec: Ounce): its 9 GB pool' if F.get('ounce') else '')
+    if F['sysres'] and not heap_api and (F.get('main_markers', set()) & {'Unity', 'Unity IL2CPP'}) and not any(v.startswith('6000.') for v in F.get('unity', ())):
+        G['stdalloc_cap'] = (f'{HEAP_CHECK_STDALLOC:#x}', 'Unity IL2CPP with virtual address memory and no heap: cap StandardAllocator at 1 GB so Unity keeps ~3.3 GB of the 4.38 GB alias region (even when built with --no-heap-check)')
     G['sys_resource'] = (f'{F["sysres"]:#x}', f'the NPDM declares {F["sysres"] // MiB} MB of system resource' + ('' if F['sysres'] else
                          ': IsVirtualAddressMemoryEnabled is false, as on Horizon (Big Brain Academy: Brain vs. Brain sets a heap only then)'))
 
