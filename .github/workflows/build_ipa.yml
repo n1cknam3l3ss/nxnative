@@ -127,6 +127,26 @@ jobs:
           echo "=== Input NSP directory ==="
           ls -lh input_nsp/ || true
 
+      - name: Restore Shader Cache from GitHub Release
+        if: env.RUNNER_OS != 'Windows'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CACHE_REL_TAG: shader-cache-${{ github.event.inputs.cache_tag || 'totk' }}
+        run: |
+          if [ ! -d "shader_cache" ] || [ -z "$(ls -A shader_cache 2>/dev/null)" ]; then
+            echo "actions/cache empty; checking permanent GitHub Release $CACHE_REL_TAG..."
+            if gh release view "$CACHE_REL_TAG" >/dev/null 2>&1; then
+              mkdir -p /tmp/sc_dl
+              if gh release download "$CACHE_REL_TAG" --pattern "shader_cache.tar.zst*" -D /tmp/sc_dl; then
+                cat /tmp/sc_dl/shader_cache.tar.zst* | zstd -d -c | tar -xf -
+                echo "Restored shader_cache from release $CACHE_REL_TAG"
+              fi
+              rm -rf /tmp/sc_dl
+            else
+              echo "No permanent shader cache release $CACHE_REL_TAG yet."
+            fi
+          fi
+
       - name: Inject Shader Cache into Build Directory
         run: |
           if [ -d "shader_cache" ] && [ "$(ls -A shader_cache 2>/dev/null)" ]; then
@@ -172,6 +192,9 @@ jobs:
             cp -R "$d/shader" "shader_cache/$bname/"
             HAS_CACHE=true
           done
+          if [ -d "shader_cache/cas" ] && [ -n "$(ls -A shader_cache/cas 2>/dev/null)" ]; then
+            HAS_CACHE=true
+          fi
           if [ "$HAS_CACHE" = "true" ]; then
             echo "SHADERS_PRESENT=true" >> $GITHUB_ENV
             echo "=== Harvested shader cache ==="
@@ -186,6 +209,28 @@ jobs:
         with:
           path: shader_cache
           key: shader-cache-${{ github.event.inputs.cache_tag || 'totk' }}-${{ github.run_id }}
+
+      - name: Persist Shader Cache to GitHub Release
+        if: always() && env.SHADERS_PRESENT == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CACHE_REL_TAG: shader-cache-${{ github.event.inputs.cache_tag || 'totk' }}
+          CACHE_TAG_LABEL: ${{ github.event.inputs.cache_tag || 'totk' }}
+        run: |
+          rm -rf /tmp/sc_up && mkdir -p /tmp/sc_up
+          tar -cf - shader_cache | zstd -T0 -3 -o /tmp/sc_up/shader_cache.tar.zst
+          sz=$(stat -f%z /tmp/sc_up/shader_cache.tar.zst 2>/dev/null || stat -c%s /tmp/sc_up/shader_cache.tar.zst)
+          echo "Packed permanent shader cache: $sz bytes"
+          if [ "$sz" -gt 2000000000 ]; then
+            split -b 1900M /tmp/sc_up/shader_cache.tar.zst /tmp/sc_up/shader_cache.tar.zst.part
+            rm -f /tmp/sc_up/shader_cache.tar.zst
+          fi
+          gh release view "$CACHE_REL_TAG" >/dev/null 2>&1 || gh release create "$CACHE_REL_TAG" --prerelease --title "Shader Cache ($CACHE_TAG_LABEL)" --notes "Persistent shader cache for $CACHE_TAG_LABEL" || true
+          for old in $(gh release view "$CACHE_REL_TAG" --json assets -q '.assets[].name | select(startswith("shader_cache.tar.zst"))' 2>/dev/null); do
+            gh release delete-asset "$CACHE_REL_TAG" "$old" -y || true
+          done
+          gh release upload "$CACHE_REL_TAG" /tmp/sc_up/shader_cache.tar.zst* --clobber
+          rm -rf /tmp/sc_up
 
       - name: Prepare Release Assets (Split if > 2GB)
         if: success()
