@@ -1088,7 +1088,7 @@ def write_profile(pdir, app, f):
     (pdir / 'game.tsv').write_text('\n'.join(L) + '\n', encoding='utf-8')
     for n, text in EMPTY_TABLES.items(): (pdir / n).write_text(text)
     say(f'wrote a provisional game profile: {pdir / "game.tsv"}')
-    for k in ('modules', 'mem_reserve', 'op_mode'):
+    for k in ('modules', 'mem_reserve', 'stdalloc_cap', 'op_mode'):
         if k in G and G[k][1]: say(f'  {k} {G[k][0]}: {G[k][1]}')
 
 
