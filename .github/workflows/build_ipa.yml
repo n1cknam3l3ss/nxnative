@@ -209,7 +209,7 @@ jobs:
         run: |
           echo "=== Disk usage before cleanup ==="
           df -h
-          rm -f input_nsp/*.nsp input_nsp/*.xci input_nsp/*.nsz input_nsp/*.xcz
+          rm -f input_nsp/*.nsp input_nsp/*.xci input_nsp/*.nsz input_nsp/*.xcz input_nsp/*.nup
           if [ "${{ github.event.inputs.romfs_mode }}" != "separate" ]; then
             rm -rf input_nsp/*_build/extract
           fi
