@@ -388,6 +388,30 @@ static void copy_stream(void) { @autoreleasepool {
     bad = 0; for (uint64_t i = lo[0][1]; i < hi[0][1]; i++) bad += m[OFF + i] != 0x55;
     EXPECT("the store is in the storage, every byte of the level", 0, bad);
     EXPECT("and the CPU write", 0x66, m[OFF + lo[2][0] + 3]);
+    // Stores into more storages than the initial capacity, none of them this texture's (The Adventures of Elliot: up to 394 in one command buffer): each is held, gaps and zero-size queries are not,
+    // adjacent/overlapping ranges coalesce, and a CPU write into another texture is still uploaded
+    {
+        enum { MANY = 200 };
+        mtl_sub_begin();
+        for (int i = MANY - 1; i >= 0; i--) gsb_hold(m + OUT + 256 * i, 128);
+        gsb_hold(m + OUT, 0);
+        int held = 0;
+        for (int i = 0; i < MANY; i++)
+            held += gsb_held(m + OUT + 256 * i, 128) && !gsb_held(m + OUT + 256 * i + 128, 128) && !gsb_held(m + OUT + 256 * i, 0);
+        EXPECT("many stores in one command buffer: each storage is held, and nothing between them", MANY, held);
+        EXPECT("many stores keep exact disjoint count", MANY, g_gsbh_n);
+        uint64_t r3 = g_pkg_reuploads; m[OFF + lo[2][0] + 3] = 0x67; tex_mtl(t);
+        EXPECT("... and a CPU write into another texture is uploaded", 1, (int)(g_pkg_reuploads - r3));
+        // Bridge adjacent ranges [0, 128) + [128, 256) + [256, 384) and an overlapping span covering two more entries
+        gsb_hold(m + OUT + 128, 128);
+        EXPECT("adjacent bridge coalesces two intervals into one", MANY - 1, g_gsbh_n);
+        EXPECT("bridged span is held, boundaries are not", 1, gsb_held(m + OUT, 384) && !gsb_held(m + OUT - 16, 16) && !gsb_held(m + OUT + 384, 16));
+        gsb_hold(m + OUT + 300, 600);
+        EXPECT("overlapping bridge coalesces covered intervals", MANY - 3, g_gsbh_n);
+        EXPECT("overlapped span is held through its merged end", 1, gsb_held(m + OUT + 899, 1) && !gsb_held(m + OUT + 900, 16) && gsb_held(m + OUT + 1024, 128) && !gsb_held(m + OUT + 1152, 16));
+        mtl_wait(mtl_sub_commit(), 5000000000ull); EXPECT("many stores GPU success", 0, mtl_last_commit_error());
+        EXPECT("many stores cleared after commit", 0, gsb_held(m + OUT, 384));
+    }
     mtl_finish_gpu();   // the re-upload's batch, before another queue reads its texture
     {   // the new host texture, read on the GPU: the stored level
         id<MTLBuffer> rb = [g_dev newBufferWithLength:(size_t)W * W * 4 options:MTLResourceStorageModeShared];
@@ -593,13 +617,13 @@ static void gpu_storage(void) {
     uint64_t up = 0, reup = 0, up2 = 0, reup2 = 0; mtl_pkg_stats(&up, &reup);
     nvn_ft_poll(); mtl_sub_begin(); id<MTLTexture> host = tex_mtl(td); tex_mtl(tc); tex_mtl(tl); tex_mtl(tp); mtl_wait(mtl_sub_commit(), 5000000000ull); mtl_pkg_stats(&up2, &reup2);
     EXPECT("they stay GPU textures: nothing is uploaded from the storage the host wrote", 1, host && up == up2 && reup == reup2 && mtl_tex_gpu_owned(td->serial) && mtl_tex_gpu_owned(tc->serial) && mtl_tex_gpu_owned(tl->serial)
-           && !tex_cpu_written(td->serial) && !tex_cpu_written(tc->serial) && !tex_cpu_written(tl->serial) && gws_owned((uintptr_t)td->mem, (uintptr_t)td->mem + td->L.size));
+           && !tex_cpu_written(td) && !tex_cpu_written(tc) && !tex_cpu_written(tl) && gws_owned((uintptr_t)td->mem, (uintptr_t)td->mem + td->L.size));
     EXPECT("nothing held once committed", 1, !gsb_held(td->mem, td->L.size) && !gsb_held(tp->mem, tp->L.size));
     memcpy((uint8_t *)mem + 0xa0000, td->mem, td->L.size);
     h_nvnTextureBuilderSetStorage(&tb, (const NVNmemoryPool *)&pool, 0xa0000); EXPECT("moved texture init", 1, h_nvnTextureInitialize(&moved, &tb));
     memset(lin, 0xEE, W * W * 4); h_nvnTextureReadTexels(&moved, NULL, &region, lin); bad = 0; for (int i = 0; i < W * W; i++) bad += memcmp(lin + i * 4, expected, 4) != 0;
     EXPECT("storage moved with memcpy -> a texture there holds the drawing (ReadTexels), every pixel", 0, bad);
-    EXPECT("and is taken from its storage", 1, tex_cpu_written(TX(&moved)->serial));
+    EXPECT("and is taken from its storage", 1, tex_cpu_written(TX(&moved)));
     free(lin);
     h_nvnTextureFinalize(&moved); h_nvnTextureFinalize(&pkc); h_nvnTextureFinalize(&cleared); h_nvnTextureFinalize(&copied); h_nvnTextureFinalize(&drawn);
     mtl_alias_drop_pool(&pool); nvn_dirty_remove_range(mem); mtl_pool_del(mem); mtl_drain(); free(mem);

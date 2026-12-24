@@ -52,12 +52,17 @@ class Representatives(unittest.TestCase):
         return dict(os.environ, DM_GAME='01007BB017812000', J=str(workers), DM_SPLIT_REGISTERED_MAP='',
                     DM_UE_SHADERS=str(self.root / 'ue_shaders'), DM_GLSLC_CAPTURE=str(self.root / 'glslc_capture'))
 
-    def split(self, workers=1, versions=()):
+    def split(self, workers=1, versions=(), dlc_roms=(), extra_env=None):
         out = [self.root / name for name in ('pkg', 'map.tsv', 'facts.tsv', 'pairs.tsv', 'pso.tsv')]
         roms = ','.join(str(r) for r, _ in [(self.rom, self.main), *versions])
         mains = ','.join(str(m) for _, m in [(self.rom, self.main), *versions])
-        result = subprocess.run([sys.executable, REPO / 'dm/gfx/tools/shader_split.py', roms, mains, *out],
-                                capture_output=True, text=True, env=self.split_env(workers))
+        cmd = [sys.executable, REPO / 'dm/gfx/tools/shader_split.py', roms, mains, *out]
+        if dlc_roms:
+            cmd.append(','.join(str(r) for r in dlc_roms))
+        env = self.split_env(workers)
+        if extra_env:
+            env.update(extra_env)
+        result = subprocess.run(cmd, capture_output=True, text=True, env=env)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertNotIn('[RED]', result.stdout + result.stderr)
         rows = [line.split('\t') for line in out[1].read_text().splitlines()
@@ -122,6 +127,35 @@ class Representatives(unittest.TestCase):
             ss.skey(*c): ('vs_main.bin', 2, 'vertex', 'main@v327680#BNSH@0x80#var2', *c),
         })
 
+    def test_packing_splits_base_update_and_dlc_under_a_path_with_commas(self):
+        root = self.root / "Game, with spaces"
+        roms = [root / version / 'RomFS' for version in ('v0', 'v65536')]
+        mains = [rom.parent / 'main' for rom in roms]
+        dlc = root / 'aoc/7'
+        for path in (*roms, dlc):
+            path.mkdir(parents=True)
+        for main in mains:
+            main.write_bytes(nso(b''))
+
+        ctl, code = fz.VS
+        expected = {}
+        for i, (folder, prefix) in enumerate(zip((*roms, dlc), ('', '/v65536', '/aoc/7'))):
+            shader = code[:-1] + bytes([code[-1] ^ i])
+            data, _ = bnsh([[(8, ctl, shader)]])
+            (folder / 'one.bnsh').write_bytes(data)
+            expected[ss.skey(ctl, shader)] = f'{prefix}/one.bnsh#BNSH@0x0#var0'
+
+        profile = root / 'profile'
+        profile.mkdir()
+        (profile / 'game.tsv').write_text('modules\tmain\n')
+        with mock.patch.object(nsp, 'PROG'):
+            nsp.split_shaders(sys.executable, REPO, roms, mains, root / 'pkg',
+                              self.split_env(), root / 'logs', game.Game(profile), provisional=True, dlc_roms=[dlc])
+
+        rows = nsp.data_rows((profile / 'shader_map.tsv').read_bytes())
+        actual = dict(line.decode().split('\t')[3:] for line in rows if not line.startswith(b'package\t'))
+        self.assertEqual(actual, expected)
+
     def test_ue_duplicates_keep_first_archive_entry_and_record_order(self):
         ctl, _ = nvn2_stage(0)
         a = ctl, struct.pack('<I', 0x461) + bytes(28)
@@ -138,6 +172,21 @@ class Representatives(unittest.TestCase):
             ss.skey(*a): ('vs_other.bin', 1, 'vertex', prefix + '1', *a),
         })
         self.assertEqual(self.split(workers=2)[1], before)
+
+    def test_dlc_ue_shader_archives_split_with_base_precedence(self):
+        ctl, _ = nvn2_stage(0)
+        shared = ctl, struct.pack('<I', 0x461) + bytes(28)
+        dlc_only = ctl, shared[1][:-1] + b'\x02'
+        ue = self.root / 'ue_shaders'; ue.mkdir()
+        (ue / 'ShaderArchive-Base.ushaderbytecode').write_bytes(archive([shared]))
+        dlc_rom = self.root / '12'; dlc_rom.mkdir()
+        aoc_ue = self.root / 'aoc_ue_shaders' / '12'; aoc_ue.mkdir(parents=True)
+        (aoc_ue / 'ShaderArchive-DLC.ushaderbytecode').write_bytes(archive([shared, dlc_only]))
+        rows, _ = self.split(dlc_roms=[dlc_rom], extra_env={'DM_AOC_UE_SHADERS': str(self.root / 'aoc_ue_shaders')})
+        by_key = {r[3]: r for r in rows}
+        self.assertEqual(set(by_key), {ss.skey(*shared), ss.skey(*dlc_only)})
+        self.assertEqual(by_key[ss.skey(*shared)][4], '/ue_shaders/ShaderArchive-Base.ushaderbytecode#UE0')
+        self.assertEqual(by_key[ss.skey(*dlc_only)][4], '/aoc/12/ue_shaders/ShaderArchive-DLC.ushaderbytecode#UE1')
 
     def test_packing_keeps_registered_representatives_and_package_indices(self):
         for location in ('main', 'unreal'):
@@ -186,6 +235,34 @@ class Representatives(unittest.TestCase):
                     with self.assertRaisesRegex(nsp.BuildError, 'the split shader tables differ'):
                         nsp.split_shaders(*args)
 
+    def test_packing_keeps_a_registered_source_across_romfs_files(self):
+        ctl, code = fz.VS
+        other = ctl, code[:-1] + bytes([code[-1] ^ 1])
+        registered, _ = bnsh([[(8, ctl + b'padding', code)]])
+        duplicate, _ = bnsh([[(8, ctl, code)]])
+        middle, _ = bnsh([[(8, *other)]])
+        (self.rom / 'middle.asset').write_bytes(middle)
+        registered_file = self.rom / 'z.asset'
+        registered_file.write_bytes(registered)
+        _, snapshot = self.split()
+        profile = self.root / 'registered-profile'
+        profile.mkdir()
+        (profile / 'game.tsv').write_text('modules\tmain\n')
+        for table, name in (('map', 'shader_map'), ('facts', 'shader_facts'), ('pairs', 'shader_pairs'), ('pso', 'pso_pairs')):
+            (profile / f'{name}.tsv').write_bytes(snapshot[f'{table}.tsv'])
+
+        (self.rom / 'a.asset').write_bytes(duplicate)
+        standalone, _ = self.split()
+        self.assertEqual(standalone[0][3:], [ss.skey(ctl, code), '/a.asset#BNSH@0x0#var0'])
+        pkg = self.root / 'pkg'
+        with mock.patch.object(nsp, 'PROG'):
+            args = (sys.executable, REPO, [self.rom], [self.main], pkg, self.split_env(), self.root / 'logs', game.Game(profile))
+            self.assertEqual(nsp.split_shaders(*args), nsp.package_key(pkg))
+            self.assertEqual((pkg / 'vs_other.bin').read_bytes(), snapshot['vs_other.bin'])
+            registered_file.unlink()
+            with self.assertRaisesRegex(nsp.BuildError, 'the split shader tables differ'):
+                nsp.split_shaders(*args)
+
     def test_registered_representative_cannot_hide_a_conflicting_rt_copy(self):
         a, _ = record()
         b, _ = record(entries=((('begin', 'continue'), 0, 64),))
@@ -195,8 +272,12 @@ class Representatives(unittest.TestCase):
         key = ss.skey(*first[2:])
         shader_map = self.root / 'registered.tsv'
         shader_map.write_text(f'rt_main.bin\t0\traytracing\t{key}\t{registered[0]}\n')
+        sources = ss.read_registered_sources(str(shader_map))
         with self.assertRaisesRegex(SystemExit, 'control section or code area differs'):
-            ss.uniq_keys([first, registered, conflict], str(shader_map))
+            ss.uniq_keys([first, registered, conflict], sources)
+        results = [(copy[0], {key: copy}, set(), {}) for copy in (first, registered, conflict)]
+        with self.assertRaisesRegex(SystemExit, 'control section or code area differs'):
+            ss.merge_keys(results, sources)
 
 
 if __name__ == '__main__':

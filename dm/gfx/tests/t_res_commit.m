@@ -26,7 +26,7 @@ static int wait_signal(dispatch_semaphore_t s) { return dispatch_semaphore_wait(
 static dispatch_semaphore_t hold_lock(dispatch_semaphore_t release) {
     dispatch_semaphore_t held = dispatch_semaphore_create(0), done = dispatch_semaphore_create(0);
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        pthread_mutex_lock(&g_res_commit_mu); dispatch_semaphore_signal(held); dispatch_semaphore_wait(release, DISPATCH_TIME_FOREVER); pthread_mutex_unlock(&g_res_commit_mu); dispatch_semaphore_signal(done); });
+        os_unfair_lock_lock(&g_res_commit_mu); dispatch_semaphore_signal(held); dispatch_semaphore_wait(release, DISPATCH_TIME_FOREVER); os_unfair_lock_unlock(&g_res_commit_mu); dispatch_semaphore_signal(done); });
     dispatch_semaphore_wait(held, DISPATCH_TIME_FOREVER);
     return done;
 }
@@ -72,7 +72,7 @@ int main(void) { @autoreleasepool {
     NSMutableArray *small = [NSMutableArray array];
     dispatch_semaphore_t held = dispatch_semaphore_create(0), released = dispatch_semaphore_create(0);
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        pthread_mutex_lock(&g_res_commit_mu); dispatch_semaphore_signal(held); usleep(100000); pthread_mutex_unlock(&g_res_commit_mu); dispatch_semaphore_signal(released);
+        os_unfair_lock_lock(&g_res_commit_mu); dispatch_semaphore_signal(held); usleep(100000); os_unfair_lock_unlock(&g_res_commit_mu); dispatch_semaphore_signal(released);
     });
     dispatch_semaphore_wait(held, DISPATCH_TIME_FOREVER);
     uint64_t worst = 0, t_all = bp_now();
@@ -85,17 +85,19 @@ int main(void) { @autoreleasepool {
     int all = 1; for (id<MTLBuffer> s in small) all &= [g_res containsAllocation:s];
     CHECK("everything added is in the set after the commit", all);
 
-    // A change another thread's commit took is in the set when this thread's res_commit returns
+    // A change another thread's commit took is in the set (and any removal's allocation is released) when this thread's res_commit returns
     for (int round = 0; round < 50; round++) {
         id<MTLBuffer> x = buf(BIG_BYTES / 4), y = buf(4096);
+        __weak id<MTLBuffer> weak_d = nil;
+        @autoreleasepool { id<MTLBuffer> d = buf(BIG_BYTES / 8); weak_d = d; res_add(d); res_commit(); res_remove(d); }
         res_add(x);
         dispatch_semaphore_t go = dispatch_semaphore_create(0), fin = dispatch_semaphore_create(0);
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ dispatch_semaphore_signal(go); res_commit(); dispatch_semaphore_signal(fin); });
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ dispatch_semaphore_signal(go); res_commit(); dispatch_semaphore_signal(fin); });
         dispatch_semaphore_wait(go, DISPATCH_TIME_FOREVER);
         res_add(y); res_commit();
-        int ok = [g_res containsAllocation:x] && [g_res containsAllocation:y];
+        int ok = [g_res containsAllocation:x] && [g_res containsAllocation:y] && weak_d == nil;
         dispatch_semaphore_wait(fin, DISPATCH_TIME_FOREVER);
-        if (!ok) { CHECK("a change committed by another thread is in the set when res_commit returns", 0); break; }
+        if (!ok) { CHECK("a change committed by another thread is in the set and released when res_commit returns", 0); break; }
         res_remove(x); res_remove(y); res_commit();
     }
     CHECK("racing commits leave nothing queued", !res_pending());

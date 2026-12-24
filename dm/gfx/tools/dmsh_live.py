@@ -49,14 +49,13 @@ def compile_stage(profile, cache, chain, request, key):
         profile_dir = work / profile.id
         profile_dir.mkdir()
         shutil.copyfile(profile.table('game.tsv'), profile_dir / 'game.tsv')
-        for name in ('shader_facts.tsv', 'bf_want.tsv', 'dual_want.tsv'):
+        for name in ('shader_facts.tsv', 'bf_want.tsv'):
             source = profile.table(name)
             if source.is_file():
                 shutil.copyfile(source, profile_dir / name)
 
         name = f'{stage}_live.bin'
         (profile_dir / 'shader_map.tsv').write_text(f'{name}\t0\t{split.STAGE_NAME[stage]}\t{key}\t/live\n')
-        (profile_dir / 'shader_map.tsv.conflicts.tsv').touch()
         (profile_dir / 'shader_pairs.tsv').touch()
         header = struct.pack('<8s8s24xII8x', b'BTCDBTCD', bytes.fromhex(key), len(control), len(code))
         (work / name).write_bytes(header + code + control)

@@ -8,29 +8,48 @@
 // NVN driver (nxnative PR #11) and taken from MacNativeGames 3c482a7, with the shapes of t_tex_layout.
 #include "nvn_tex.h"
 
-typedef struct { uint8_t bpb, bw, bh; } fmt_t;   // Bytes per block, block width, block height (for uncompressed formats block width and height = 1)
+typedef nvn_fmt_info fmt_t;   // Bytes per block, block width, block height (for uncompressed formats block width and height = 1)
 
-static fmt_t fmt_of(int f) {
-    static const uint8_t astc[14][2] = {{4,4},{5,4},{5,5},{6,5},{6,6},{8,5},{8,6},{8,8},{10,5},{10,6},{10,8},{10,10},{12,10},{12,12}};
-    if (f >= 0x79 && f <= 0x94) { int k = (f - 0x79) % 14; return (fmt_t){16, astc[k][0], astc[k][1]}; }
-    if (f >= 0x41 && f <= 0x50) {                         // DXT / RGTC / BPTC: 4×4 blocks
-        int b8 = (f <= 0x42) || (f == 0x45 || f == 0x46) || (f == 0x49 || f == 0x4A);
-        return (fmt_t){b8 ? 8 : 16, 4, 4};
-    }
-    static const struct { uint8_t lo, hi, bpb; } r[] = {
-        {0x01,0x04,1},{0x05,0x09,2},{0x0A,0x0C,4},{0x0D,0x10,2},{0x11,0x15,4},{0x16,0x18,8},
-        {0x19,0x1C,3},{0x1D,0x21,6},{0x22,0x24,12},{0x25,0x28,4},{0x29,0x2D,8},{0x2E,0x30,16},
-        {0x31,0x31,1},{0x32,0x32,2},{0x33,0x35,4},{0x36,0x36,8},{0x37,0x38,4},{0x39,0x3C,2},{0x3D,0x40,4},
-        {0x51,0x52,1},{0x53,0x54,2},{0x55,0x56,4},{0x57,0x58,2},{0x59,0x5A,4},{0x5B,0x5C,8},
-        {0x5D,0x5E,3},{0x5F,0x60,6},{0x61,0x62,12},{0x63,0x64,4},{0x65,0x66,8},{0x67,0x68,16},
-        {0x69,0x6C,4},{0x6D,0x70,4},{0x71,0x75,8},{0x76,0x78,16},{0x95,0x98,2},{0x99,0x9C,4},
-    };
-    for (unsigned i = 0; i < sizeof r / sizeof *r; i++)
-        if (f >= r[i].lo && f <= r[i].hi) return (fmt_t){r[i].bpb, 1, 1};
-    return (fmt_t){0, 1, 1};
+#define F1(b) { (b), 1, 1 }
+#define FB(b, w, h) { (b), (w), (h) }
+const nvn_fmt_info g_nvn_fmt_lut[256] = {
+    [0x00] = F1(0),
+    [0x01 ... 0x04] = F1(1),  [0x05 ... 0x09] = F1(2),  [0x0A ... 0x0C] = F1(4),
+    [0x0D ... 0x10] = F1(2),  [0x11 ... 0x15] = F1(4),  [0x16 ... 0x18] = F1(8),
+    [0x19 ... 0x1C] = F1(3),  [0x1D ... 0x21] = F1(6),  [0x22 ... 0x24] = F1(12),
+    [0x25 ... 0x28] = F1(4),  [0x29 ... 0x2D] = F1(8),  [0x2E ... 0x30] = F1(16),
+    [0x31]          = F1(1),  [0x32]          = F1(2),  [0x33 ... 0x35] = F1(4),
+    [0x36]          = F1(8),  [0x37 ... 0x38] = F1(4),  [0x39 ... 0x3C] = F1(2),
+    [0x3D ... 0x40] = F1(4),
+    // DXT / RGTC / BPTC: 4x4 blocks
+    [0x41 ... 0x42] = FB(8, 4, 4),  [0x43 ... 0x44] = FB(16, 4, 4),
+    [0x45 ... 0x46] = FB(8, 4, 4),  [0x47 ... 0x48] = FB(16, 4, 4),
+    [0x49 ... 0x4A] = FB(8, 4, 4),  [0x4B ... 0x50] = FB(16, 4, 4),
+    [0x51 ... 0x52] = F1(1),  [0x53 ... 0x54] = F1(2),  [0x55 ... 0x56] = F1(4),
+    [0x57 ... 0x58] = F1(2),  [0x59 ... 0x5A] = F1(4),  [0x5B ... 0x5C] = F1(8),
+    [0x5D ... 0x5E] = F1(3),  [0x5F ... 0x60] = F1(6),  [0x61 ... 0x62] = F1(12),
+    [0x63 ... 0x64] = F1(4),  [0x65 ... 0x66] = F1(8),  [0x67 ... 0x68] = F1(16),
+    [0x69 ... 0x6C] = F1(4),  [0x6D ... 0x70] = F1(4),  [0x71 ... 0x75] = F1(8),
+    [0x76 ... 0x78] = F1(16),
+    // ASTC linear (0x79..0x86) and sRGB (0x87..0x94)
+    [0x79] = FB(16,4,4),  [0x7A] = FB(16,5,4),  [0x7B] = FB(16,5,5),  [0x7C] = FB(16,6,5),
+    [0x7D] = FB(16,6,6),  [0x7E] = FB(16,8,5),  [0x7F] = FB(16,8,6),  [0x80] = FB(16,8,8),
+    [0x81] = FB(16,10,5), [0x82] = FB(16,10,6), [0x83] = FB(16,10,8), [0x84] = FB(16,10,10),
+    [0x85] = FB(16,12,10),[0x86] = FB(16,12,12),
+    [0x87] = FB(16,4,4),  [0x88] = FB(16,5,4),  [0x89] = FB(16,5,5),  [0x8A] = FB(16,6,5),
+    [0x8B] = FB(16,6,6),  [0x8C] = FB(16,8,5),  [0x8D] = FB(16,8,6),  [0x8E] = FB(16,8,8),
+    [0x8F] = FB(16,10,5), [0x90] = FB(16,10,6), [0x91] = FB(16,10,8), [0x92] = FB(16,10,10),
+    [0x93] = FB(16,12,10),[0x94] = FB(16,12,12),
+    [0x95 ... 0x98] = F1(2),  [0x99 ... 0x9C] = F1(4),
+    [0x9D ... 0xA1] = F1(0),  [0xA2]          = F1(8),
+    [0xA3 ... 0xFF] = F1(0),
+};
+#undef F1
+#undef FB
+
+static inline fmt_t fmt_of(int f) {
+    return (unsigned)f < 256u ? g_nvn_fmt_lut[(unsigned)f] : (fmt_t){0, 1, 1};
 }
-
-int nvn_fmt_bpb(int f, int *bw, int *bh) { fmt_t t = fmt_of(f); if (bw) *bw = t.bw; if (bh) *bh = t.bh; return t.bpb; }
 
 static uint32_t mip(uint32_t s, unsigned l) { s >>= l; return s ? s : 1; }
 static uint32_t blk(uint32_t s, uint32_t b) { return (s + b - 1) / b; }
@@ -171,13 +190,14 @@ void nvn_tex_layout(const nvn_texdesc *d, nvn_texlayout *o) {
     else if (dpl == 2) { uint32_t ah = blk(h * sy, t.bh); tileH = pick_tile(ah * 3 / 16); }
     else if (dpl == 3) tileD = pick_tile(z + z / 2);
     uint64_t ls = layer_bytes(d, dpl, layered, w, h, z, tileH, tileD, t);
-    // MINIMAL_LAYOUT (0x200): the driver keeps the automatic block height and depth only when the whole layer (every level, the layer alignment) is no larger than with 1-GOB blocks,
+    // NVN2 flag 0x2000 explicitly selects one-GOB blocks. MINIMAL_LAYOUT (0x200) takes precedence if both are set:
+    // the driver keeps the automatic block height and depth only when the whole layer (every level, the layer alignment) is no larger than with 1-GOB blocks,
     // else it takes 1-GOB blocks (digitalhivehub's driver sweep, nxnative PR #11: no difference left outside SPARSE). A packaged layout and a sparse texture's tiles keep their own.
     // Tears of the Kingdom's Depths: two 320×320 RGB5A1 / RGB565 textures sit right before mesh data in one resource and take 204,800 bytes each; laid out with the automatic 16 GOBs
     // (245,760 bytes), WriteTexels overwrote the mesh behind them and the terrain came out as huge stretched walls (GitHub issue #183)
-    if ((d->flags & 0x200) && !d->pkg_layout && !sparse_of(d) && (tileH || tileD)) {
+    if ((d->flags & 0x2200) && !d->pkg_layout && !sparse_of(d) && (tileH || tileD)) {
         uint64_t one = layer_bytes(d, dpl, layered, w, h, z, 0, 0, t);
-        if (one != ls) { tileH = tileD = 0; ls = one; }
+        if (!(d->flags & 0x200) || one != ls) { tileH = tileD = 0; ls = one; }
     }
     o->tileH = tileH; o->tileD = tileD;
     o->layer_size = ls;
@@ -243,4 +263,20 @@ int nvn_tbuf_rows(uint64_t n, uint32_t bpb, uint32_t align, uint32_t *w, uint32_
     uint64_t r = (uint64_t)*w * bpb; r = (r + align - 1) / align * align;
     *row = (uint32_t)r;
     return *h == 1 || r == (uint64_t)NVN_TBUF_ROW * bpb;   // several rows must lie back to back, as the wrapped address assumes
+}
+
+// NVN storage class (NVNstorageClass): the GPU page-table storage kind with bit 8 (0x100) set.
+// 0x100 is NVN_STORAGE_CLASS_BUFFER (pitch-linear: BUFFER target, LINEAR and LINEAR_RENDER_TARGET).
+// On Maxwell (NVN1, nvn2 == 0), pitch-linear (0x100) and non-compressible block-linear (0x1FE = 0x100 | NV_MMU_PTE_KIND_GENERIC_16BX2) are separate storage classes.
+// On Ampere (NVN2 / Switch 2, nvn2 != 0), Turing/Ampere unified pitch and non-compressible block-linear into generic memory (NVN_STORAGE_CLASS_BUFFER = 0x100):
+// ELDEN RING Tarnished Edition routes storage class 0x100 to its 2176 MB main pool and everything else (other than the probe class) to dedicated COMPRESSIBLE pools (main+0x2eec11c);
+// separating non-compressible block-linear from 0x100 on NVN2 left the 2176 MB pool unused and overflowed the 512 MB fallback pool on world load.
+// Compressible textures (NVN_TEXTURE_FLAGS_COMPRESSIBLE) take distinct classes by depth/stencil format or color bytes-per-block and sample count.
+int nvn_tex_storage_class(const nvn_texdesc *d, int nvn2) {
+    if (d->target == 0xA || (d->flags & 0x50)) return 0x100;   // NVN_STORAGE_CLASS_BUFFER (BUFFER target, LINEAR, LINEAR_RENDER_TARGET)
+    if (!(d->flags & 0x8)) return nvn2 ? 0x100 : 0x1FE;        // Ampere NVN2 unifies non-compressible with 0x100; Maxwell NVN1 uses GENERIC_16BX2 (0x1FE)
+    int ms = d->samples >= 8 ? 3 : d->samples >= 4 ? 2 : d->samples >= 2 ? 1 : 0;
+    if (d->format >= 0x31 && d->format <= 0x36) return 0x120 + (d->format - 0x31) * 4 + ms;
+    int bpb = fmt_of(d->format).bpb;
+    return 0x140 + (bpb & 0x1F) * 4 + ms;
 }

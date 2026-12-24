@@ -101,6 +101,7 @@ jobs:
               rm -f input_nsp/game.zip
             else
               local ext="nsp"
+              if [[ "$url" == *".nup"* ]]; then ext="nup"; fi
               if [[ "$url" == *".nsz"* ]]; then ext="nsz"; fi
               if [[ "$url" == *".xci"* ]]; then ext="xci"; fi
               if [[ "$url" == *".xcz"* ]]; then ext="xcz"; fi

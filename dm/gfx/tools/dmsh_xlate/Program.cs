@@ -23,7 +23,7 @@ using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 
-static class SwshXlate
+static partial class SwshXlate
 {
     // NVN's handle tables in c[2], byte offsets, 8 bytes per slot (one layout in every game, see dm/gfx/tools/dmsh_build.py): combined textures 0x20 + 8 r, images 0x120 + 8 r (8 slots),
     // separate textures 0x168 + 8 r (slot 128 + r), separate samplers 0x568 + 8 r
@@ -36,43 +36,83 @@ static class SwshXlate
     {
         readonly byte[] _code; readonly JsonObject _job; int _binding = 1; public readonly List<string> Notes = new();
         readonly byte[] _c1;
-        public Accessor(byte[] code, JsonObject job, Dictionary<int, SamplerType> imageTypes = null, Dictionary<int, SamplerType> textureTypes = null) { if (job["rt"] != null) _binding = RayTracingProgram.ReservedBindings; else if (job["geometry_topology"] != null) _binding = 40; _code = code; _job = job; _c1 = job["c1"] is JsonNode h ? Convert.FromHexString((string)h) : Array.Empty<byte>(); _imageTypes = imageTypes; _textureTypes = textureTypes; }
+        public Accessor(byte[] code, JsonObject job, Dictionary<int, SamplerType> imageTypes = null, Dictionary<int, SamplerType> textureTypes = null, HashSet<int> metaQuerySlots = null) { if (job["rt"] != null) _binding = RayTracingProgram.ReservedBindings; else if (job["geometry_topology"] != null) _binding = 40; _code = code; _job = job; _c1 = job["c1"] is JsonNode h ? Convert.FromHexString((string)h) : Array.Empty<byte>(); _imageTypes = imageTypes; _textureTypes = textureTypes; _metaQuerySlots = metaQuerySlots; }
         public bool QueryRawGlobalMemory() => _job["rt"] != null;
         public bool QueryHostSupportsImageLoadFormatted() => _job["rt"] == null;
         // A texture query on an image handle (TXQ on c2 0x120 + 8 r: Unreal's GetDimensions on the RWTexture3D a compute shader writes) asks the type of that handle, which a table built
         // without the game's PC shaders does not answer, and the 2D default took a 3D image's depth from its width. The shader's own surface instructions give the image's type: the
-        // first translation records that a query went unanswered (ImageQueryGuessed), and Main translates again with the types of the images it found, by c2 handle (ImageTypesOf)
+        // first translation records that a query went unanswered (ImageQueryGuessed), and Main translates again with the types of the images it found, by image slot (ImageTypesOf).
+        // The same for a texture (Princess Peach: Showtime!'s size query on a volume it also samples, 1,463 of its shaders), by texture slot (Slot).
+        // When a static TXQ's c[2] slot has neither an explicit answer nor a single non-query shape in the shader (e.g. Ace Combat 7's query-only cloud volume slot 131, or a slot sampled
+        // with mixed shapes), guessing 2D produces invalid SPIR-V for Z queries and fails Metal's texture-type check at runtime. Those slots go into _metaQuerySlots and lower on pass 2 to
+        // per-slot descriptor metadata (nvn_texq_<slot>, DMSH_KIND_TEX_META), which the host fills from tex_query_row().
         readonly Dictionary<int, SamplerType> _imageTypes; public bool ImageQueryGuessed;
-        public Dictionary<int, SamplerType> ImageTypesOf(ShaderProgram p)
-        {
-            var types = new Dictionary<int, SamplerType>();
-            foreach (var im in p.Info.Images) if (im.CbufSlot == (_job["rt"] != null ? 3 : 2) || im.CbufSlot < 0) types[im.HandleIndex] = im.Type & (SamplerType.Mask | SamplerType.Array);
-            return types;
-        }
-        // The same for a texture (Princess Peach: Showtime!'s size query on a volume it also samples, 1,463 of its shaders). A handle ORs a texture word and a sampler word, and the query's has
-        // another sampler word than the sample's, so Ryujinx's merge by handle (MergeTextureMeta) keeps them apart and the query gets its own binding, typed 2D, of a 3D texture: a binding Metal
-        // does not define. So the types go by texture slot, as the answer table does (Slot). A binding whose handle a query guessed counts only when it is not the guess: then an instruction typed
-        // it, through that merge. A slot two instructions give different types is left out. Only a slot a query guessed and another instruction types otherwise is returned, as nothing else would change
         readonly Dictionary<int, SamplerType> _textureTypes; readonly HashSet<int> _guessedHandles = new();
-        public Dictionary<int, SamplerType> TextureTypesOf(ShaderProgram p)
+        readonly HashSet<int> _metaQuerySlots; readonly HashSet<int> _queriedSlots = new();
+        public void ResolveQueries(ShaderProgram p, out Dictionary<int, SamplerType> imageTypes, out Dictionary<int, SamplerType> textureTypes, out HashSet<int> metaQuerySlots)
         {
-            var types = new Dictionary<int, SamplerType>(); var mixed = new HashSet<int>();
+            var imgBySlot = new Dictionary<int, SamplerType>(); var mixedImg = new HashSet<int>();
+            foreach (var im in p.Info.Images)
+            {
+                if (im.ArrayLength != 1) continue;
+                int islot = Slot(im.HandleIndex, im.CbufSlot, true);
+                if (islot < 0) continue;
+                SamplerType ity = im.Type & (SamplerType.Mask | SamplerType.Array);
+                if (imgBySlot.TryGetValue(islot, out SamplerType seen) && seen != ity) mixedImg.Add(islot); else imgBySlot[islot] = ity;
+            }
+            var accTex = new Dictionary<int, SamplerType>(); var mixedTex = new HashSet<int>();
             foreach (var t in p.Info.Textures)
             {
-                if (t.ArrayLength != 1) continue;
-                SamplerType ty = t.Type & (SamplerType.Mask | SamplerType.Array | SamplerType.Multisample);
+                if (t.ArrayLength != 1 || !t.AccurateType) continue;
                 int slot = Slot(t.HandleIndex, t.CbufSlot, false);
-                if (slot < 0 || (ty == SamplerType.Texture2D && _guessedHandles.Contains(t.HandleIndex))) continue;
-                if (types.TryGetValue(slot, out SamplerType seen) && seen != ty) mixed.Add(slot); else types[slot] = ty;
+                if (slot < 0) continue;
+                SamplerType ty = t.Type & (SamplerType.Mask | SamplerType.Array | SamplerType.Multisample);
+                if (accTex.TryGetValue(slot, out SamplerType seen) && seen != ty) mixedTex.Add(slot); else accTex[slot] = ty;
             }
-            var guessed = new HashSet<int>(_guessedHandles.Select(h => Slot(h, -1, false)));
-            return types.Where(kv => !mixed.Contains(kv.Key) && guessed.Contains(kv.Key) && kv.Value != SamplerType.Texture2D).ToDictionary(kv => kv.Key, kv => kv.Value);
+            var imgOut = new Dictionary<int, SamplerType>();
+            var texOut = new Dictionary<int, SamplerType>();
+            var metaOut = new HashSet<int>();
+            var guessedSlots = new HashSet<int>(_queriedSlots);
+            foreach (int h in _guessedHandles)
+            {
+                int s = Slot(h, -1, false);
+                if (s >= 0) guessedSlots.Add(s);
+            }
+            foreach (int slot in guessedSlots)
+            {
+                if (slot >= 32 && slot < 32 + ImgSlots)
+                {
+                    int islot = slot - 32;
+                    if (imgBySlot.TryGetValue(islot, out SamplerType ity) && !mixedImg.Contains(islot))
+                        imgOut[islot] = ity;
+                    else if (_queriedSlots.Contains(slot))
+                        metaOut.Add(slot);
+                }
+                else
+                {
+                    if (accTex.TryGetValue(slot, out SamplerType ty) && !mixedTex.Contains(slot))
+                    {
+                        if (ty != SamplerType.Texture2D) texOut[slot] = ty;
+                    }
+                    else if (_queriedSlots.Contains(slot))
+                    {
+                        metaOut.Add(slot);
+                    }
+                }
+            }
+            if (ImageQueryGuessed && _job["rt"] != null)
+            {
+                foreach (var kv in imgBySlot) if (!mixedImg.Contains(kv.Key)) imgOut[kv.Key] = kv.Value;
+            }
+            imageTypes = imgOut.Count > 0 ? imgOut : null;
+            textureTypes = texOut.Count > 0 ? texOut : null;
+            metaQuerySlots = metaOut.Count > 0 ? metaOut : null;
         }
         // c1 constant segment (the 0x100 bytes before the control segment in the shader package): the jump table of indirect jump BRX lives here (LDC c[1]); without it the translator cannot resolve jump targets and control flow goes wrong (particle shaders loop forever)
         public int QueryConstantBuffer1Size() => _c1.Length;
         public int[] QueryAmpereComputeC0Layout() => _job["nvn2_cs"] is JsonArray l ? l.Select(v => (int)v).ToArray() : null;
-        public int QueryAmpereStageBank() => _job["stage_bank"] is JsonNode b ? (int)b : -1;   // an NVN2 graphics stage's own bank, its push block 1 + stage index (dmsh_build.py job_for)
         public int[] QueryAmpereStageMemory() => _job["stage_memory"] is JsonArray l ? l.Select(v => (int)v).ToArray() : null;   // a task or mesh shader (dmsh_meshstage.py)
+        public int QueryAmpereStageInputWords() => _job["stage_input_words"] is JsonNode n ? (int)n : 0;   // a mesh shader's spilled task payload (dmsh_meshstage.py)
         public uint ConstantBuffer1Read(int offset) { if (offset >= 0 && offset + 4 <= _c1.Length) return BitConverter.ToUInt32(_c1, offset); Notes.Add($"c1 read out of bounds +{offset:X} (c1 length {_c1.Length})"); return 0; }
         // All resources go into set 0, each with a distinct binding number (spirv-cross emits them as one argument buffer); the translator's convention of giving the buffer of constant segment number index binding = index+1 is not relied on
         // The translator's own messages (a bindless read it resolved, or could not and removed, its result 0; an invalid encoding) go into the notes, marked, which dmsh_build.py counts apart
@@ -81,6 +121,7 @@ static class SwshXlate
         public SetBindingPair CreateImageBinding(int count, bool isBuffer) { int b = _binding; _binding += count; return new(0, b); }
         public SetBindingPair CreateStorageBufferBinding(int index) => new(0, _binding++);
         public SetBindingPair CreateTextureBinding(int count, bool isBuffer) { int b = _binding; _binding += count; return new(0, b); }
+        public SetBindingPair CreateAccelerationStructureBinding(int slot) => new(0, _binding++);
         // An address past the code is no code: FindBrxTargetsAmpere ends a jump table on it when the words after the table are not code offsets (Yoshi and the Mysterious Book's 23e73eaf528c9c0b, whose slice threw)
         public ReadOnlySpan<ulong> GetCode(ulong address, int minimumSize) => address >= (ulong)_code.Length ? default : MemoryMarshal.Cast<byte, ulong>(new ReadOnlySpan<byte>(_code)[(int)address..]);
         // A texture read whose handle the translator cannot trace to one slot indexes the texture and sampler pools by the handle's IDs (20 and 12 bits); dmsh_build.py turns these
@@ -111,13 +152,31 @@ static class SwshXlate
             }
             return -1;
         }
+        public int QueryTextureMetadataSlot(int handle, int cbufSlot = -1)
+        {
+            if (_job["rt"] != null) return -1;
+            int slot = Slot(handle, cbufSlot, false), islot = Slot(handle, cbufSlot, true);
+            if ((slot >= 0 && Get("tex", slot) != null) || (islot >= 0 && Get("img", islot) != null)) return -1;
+            if (slot < 0 || (slot >= 32 + ImgSlots && slot < SepTexSlot0)) return -1;
+            if (_metaQuerySlots != null)
+            {
+                if (_metaQuerySlots.Contains(slot))
+                {
+                    Notes.Add($"texture handle {handle:X} is slot {slot}: query lowered to per-slot descriptor metadata (nvn_texq_{slot})");
+                    return slot;
+                }
+                return -1;
+            }
+            _queriedSlots.Add(slot);
+            return -1;
+        }
         public SamplerType QuerySamplerType(int handle, int cbufSlot = -1)
         {
             int slot = Slot(handle, cbufSlot, false), islot = Slot(handle, cbufSlot, true);
             string t = (slot >= 0 ? Get("tex", slot) : null) ?? (islot >= 0 ? Get("img", islot) : null);
-            if (t == null && islot >= 0 && cbufSlot < 0)
+            if (t == null && islot >= 0)
             {
-                if (_imageTypes != null && _imageTypes.TryGetValue(handle, out SamplerType it)) { Notes.Add($"texture handle {handle:X} is image slot {islot}: type {it} from the shader's image instructions"); return it; }
+                if (_imageTypes != null && _imageTypes.TryGetValue(islot, out SamplerType it)) { Notes.Add($"texture handle {handle:X} is image slot {islot}: type {it} from the shader's image instructions"); return it; }
                 ImageQueryGuessed = true;
             }
             if (t == null && slot >= 0 && islot < 0)
@@ -153,6 +212,7 @@ static class SwshXlate
         public int QueryComputeLocalSizeY() => Local(1);
         public int QueryComputeLocalSizeZ() => Local(2);
         public int QueryComputeSharedMemorySize() => _job["shared"] is JsonNode n ? (int)n : 0;   // the shared memory size in the compute shader's control section (shader_split.py)
+        public int QueryComputeLocalMemorySize() => _job["lmem"] is JsonNode n && (int)n > 0 ? (int)n : 0x1000;
         static AttributeType Attr(string s) => s switch { "sint" => AttributeType.Sint, "uint" => AttributeType.Uint, _ => AttributeType.Float };
         public bool QueryGeometryInputFixed() => _job["geometry_topology"] != null;
         // Compute lowering must emit passthrough vertices explicitly: Metal
@@ -203,11 +263,9 @@ static class SwshXlate
 
     static int Main(string[] args)
     {
-        if (args.Length == 1 && args[0] == "--source-sha")   // first 16 digits of the sha256 of the embedded Program.cs + csproj (same convention as dmsh_chain.py)
+        if (args.Length == 1 && args[0] == "--source-sha")   // stamped at publish time from dmsh_chain.py --xlate-source-sha
         {
-            var asm = typeof(SwshXlate).Assembly; var ms = new MemoryStream();
-            foreach (var n in new[] { "src0", "src1" }) asm.GetManifestResourceStream(n).CopyTo(ms);
-            Console.WriteLine(Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(ms.ToArray()))[..16].ToLowerInvariant());
+            Console.WriteLine(SourceSha);
             return 0;
         }
         var jobs = JsonNode.Parse(File.ReadAllText(args[0])).AsArray(); string outDir = args[1]; Directory.CreateDirectory(outDir);
@@ -224,6 +282,7 @@ static class SwshXlate
                     (job["rt"] != null ? 0 : TranslationFlags.MetalUniformBounds | TranslationFlags.MetalBufferImageBias | TranslationFlags.MetalStorageBounds) |
                     (job["debug"] is JsonNode dbg && !(bool)dbg ? 0 : TranslationFlags.DebugMode) |
                     ((string)job["stage"] == "cs" ? TranslationFlags.Compute : 0) |
+                    ((string)job["stage"] == "cs" && job["mesh_stage"] == null && job["rt"] == null && job["geometry_topology"] == null && job["local"] is JsonArray ? TranslationFlags.MetalFirstStore : 0) |
                     ((string)job["arch"] == "sm86" ? TranslationFlags.Ampere : 0);
                 RayTracingProgram rt = ReadRayTracingProgram(job["rt"] as JsonObject);
                 TranslatorContext Context(Accessor accessor) => rt == null
@@ -232,25 +291,23 @@ static class SwshXlate
                 var ctx = Context(acc);
                 bool geometry = job["geometry_topology"] != null;
                 ShaderProgram p = ctx.Translate(geometry);
-                Dictionary<int, SamplerType> imageTypes = null, textureTypes = null;
-                if (acc.ImageQueryGuessed && (imageTypes = acc.ImageTypesOf(p)).Count == 0) imageTypes = null;   // a query on an image handle went unanswered: again with the images' types (see Accessor)
-                if ((textureTypes = acc.TextureTypesOf(p)).Count == 0) textureTypes = null;   // and on a texture word: again with the types its other instructions gave it
-                if (imageTypes != null || textureTypes != null)
+                acc.ResolveQueries(p, out Dictionary<int, SamplerType> imageTypes, out Dictionary<int, SamplerType> textureTypes, out HashSet<int> metaQuerySlots);
+                if (imageTypes != null || textureTypes != null || metaQuerySlots != null)
                 {
-                    acc = new Accessor(code, job, imageTypes, textureTypes);
+                    acc = new Accessor(code, job, imageTypes, textureTypes, metaQuerySlots);
                     ctx = Context(acc);
                     p = ctx.Translate(geometry);
                 }
                 if (UsesFloat64(p.BinaryCode))   // Tears of the Kingdom 1.4.3: 30 shaders used double and failed in the Metal compiler
                 {
-                    job["softfloat64"] = true; acc = new Accessor(code, job, imageTypes, textureTypes);
+                    job["softfloat64"] = true; acc = new Accessor(code, job, imageTypes, textureTypes, metaQuerySlots);
                     ctx = Context(acc);
                     p = ctx.Translate(geometry); acc.Notes.Add("FP64 lowered to FP32 (DoubleToFloat)");
                 }
                 if (geometry)
                 {
                     // A fresh context: translation mutates the decoded program.
-                    var reader = Translator.CreateContext(0, new Accessor(code, job, imageTypes, textureTypes), new TranslationOptions(TargetLanguage.Spirv, TargetApi.Vulkan, flags));
+                    var reader = Translator.CreateContext(0, new Accessor(code, job, imageTypes, textureTypes, metaQuerySlots), new TranslationOptions(TargetLanguage.Spirv, TargetApi.Vulkan, flags));
                     File.WriteAllBytes(Path.Combine(outDir, key + ".reader.spv"), reader.GenerateVertexPassthroughForCompute().BinaryCode);
                 }
                 File.WriteAllBytes(Path.Combine(outDir, key + ".spv"), VertexCounterLowering.Apply(code, (string)job["stage"], p.BinaryCode, acc.Notes));
@@ -287,9 +344,17 @@ static class SwshXlate
                         var o = new JsonObject { ["binding"] = t.Binding, ["type"] = (int)t.Type, ["format"] = t.Format.ToString(), ["cbuf_slot"] = t.CbufSlot, ["handle"] = t.HandleIndex, ["array"] = t.ArrayLength, ["separate"] = t.Separate, ["flags"] = (int)t.Flags };
                         if (t.BufferBias >= 0) o["tbx"] = t.BufferBias;
                         if (t.BufferBias >= 0 && (t.Type & SamplerType.Mask) == SamplerType.Texture2D) o["row_bias"] = true;   // a buffer image's or buffer texture's index in the offset table (TranslationFlags.MetalBufferImageBias; dmsh_reflect.py gives it to the binding, nvn_mtl.m tbuf_lead)
+                        if (t.C2SlotArray) o["c2_slots"] = true;   // proven c[2]-only dynamic slot array (BindlessElimination.IsC2SlotHandle)
                         res[name].AsArray().Add((JsonNode)o);
                     }
                 if (acc.Fetch1D.Count > 0) { var f1 = new JsonArray(); foreach (int h in acc.Fetch1D) f1.Add((JsonNode)JsonValue.Create(h)); res["fetch1d"] = f1; }
+                if (p.Info.FirstStores.Count > 0)
+                {
+                    var fs = new JsonArray();
+                    foreach (var s in p.Info.FirstStores)
+                        fs.Add((JsonNode)new JsonObject { ["reg"] = s.Reg, ["word"] = s.Word, ["value"] = s.Value });
+                    res["first_store"] = fs;
+                }
                 File.WriteAllText(Path.Combine(outDir, key + ".res.json"), res.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
                 ok++;
             }

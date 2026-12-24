@@ -1,6 +1,4 @@
-# BORDERLANDS 3: ULTIMATE EDITION: Gearbox Software / 2K, Unreal Engine 4.20.3 (OakGame paks, PhysX,
-# NVN, Wwise sound, Bink 2 movies); update 1.0.3 (v196608).
-# Discovered and profiled via nx_extract and profile_guess.py
+# Borderlands 3 1.0.3, Unreal Engine 4.24, Nintendo SDK 16.2.3.
 
 # ---- Identity ----
 title_id	01009970122E4000
@@ -12,38 +10,26 @@ ipa	Borderlands3.ipa
 app_category	public.app-category.games
 
 # ---- Versions ----
-build	v196608	1.0.3	main=ae2768797e3337ee209d7eab9574d475	rtld=1c6daa47389cb7915f054cbe9750a98e	sdk=835c229763ce5c1816a70f875bd70ccd
+build	v196608	1.0.3	main=ae2768797e3337ee209d7eab9574d475	sdk=835c229763ce5c1816a70f875bd70ccd
 package	v196608
 shader_versions	v196608
 
 # ---- Files ----
 modules	main sdk
 romfs_marker	OakGame/Content/Paks/pakchunk1-Switch.pak
-zip_store	.pak:.ttf:.usm:.bk2:.metallib
-
-# ---- Graphics ----
-# 60 fps (30 on the Switch): Unreal steps the game by the time that really passed.
-fps_target	60
+zip_store	.bk2:.pak:.metallib
 
 # ---- Memory ----
-# Unreal Engine 4.20 (OakGame): nninitStartup reserves virtual address memory for the engine.
-# The rewriter cuts the FMallocBinned3 constructor call (the host runs Unreal's heap on a malloc
-# zone outside the guest block; dm/tools/ue_malloc.py, hle_uemalloc.c) and ue_region gives the region
-# what the alias region has room for (2.81 GB).
-mem_reserve	0xF0000000
-mem_alias	0xC8000000
+# The existing UE 4.24 allocator and engine region gates support the 5 GiB guest layout.
+mem_reserve	0x140000000
+mem_alias	0x118000000
 mem_stack	0x10000000
 app_pool	0xCD500000
 sys_resource	0xc00000
 
-# ---- Input ----
-# A 3D shooter with dual-stick aim: full layout
-pad_layout	full
-
-# ---- Key ----
-pak_key	514A1776AD8474FF873E4643726BE7E79A4699B802A0A9E57D9E37E322178555
+# ---- Graphics ----
+depth_mode	zero
 
 # ---- Shader split ----
-# Inline shaders inside OakGame/Content/Paks/*.pak
-shader_groups	GlobalShaderCache=global #Engine/=engine #OakGame/=game
+shader_groups	ShaderArchive-Global-=global ShaderArchive-=game
 shader_note	Borderlands 3 shaders
