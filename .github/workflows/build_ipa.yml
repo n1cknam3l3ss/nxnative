@@ -204,8 +204,22 @@ jobs:
             echo "SHADERS_PRESENT=false" >> $GITHUB_ENV
           fi
 
+      - name: Free Disk Space Before Shader Cache Save
+        if: always()
+        run: |
+          echo "=== Disk usage before cleanup ==="
+          df -h
+          rm -f input_nsp/*.nsp input_nsp/*.xci input_nsp/*.nsz input_nsp/*.xcz
+          if [ "${{ github.event.inputs.romfs_mode }}" != "separate" ]; then
+            rm -rf input_nsp/*_build/extract
+          fi
+          rm -rf /tmp/sc_up
+          echo "=== Disk usage after cleanup ==="
+          df -h
+
       - name: Persist Shader Cache to GitHub
         if: always() && env.SHADERS_PRESENT == 'true'
+        continue-on-error: true
         uses: actions/cache/save@v4
         with:
           path: shader_cache
@@ -213,6 +227,7 @@ jobs:
 
       - name: Persist Shader Cache to GitHub Release
         if: always() && env.SHADERS_PRESENT == 'true'
+        continue-on-error: true
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CACHE_REL_TAG: shader-cache-${{ github.event.inputs.cache_tag || 'totk' }}
